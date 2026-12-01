@@ -4639,7 +4639,8 @@ class DataFetcherManager:
             [valuation_err] if valuation_err else [],
         )
 
-        # growth / earnings / institution (one AkShare call)
+        # Bound AkShare fetches independently so optional endpoints cannot
+        # discard completed financials or quarantine another stock's financials.
         if remaining_seconds <= 0:
             bundle_status = "failed"
             bundle_payload: Dict[str, Any] = {}
@@ -4647,12 +4648,29 @@ class DataFetcherManager:
             bundle_ms = 0
         else:
             bundle_timeout = min(fetch_timeout, remaining_seconds)
-            bundle_payload, bundle_err_msg, bundle_ms = self._run_with_retry(
-                lambda: self._fundamental_adapter.get_fundamental_bundle(stock_code),
-                bundle_timeout,
-                "fundamental_bundle",
-                quarantine_key=("akshare", "fundamental_bundle"),
-            )
+            bundle_started = time.monotonic()
+            bundle_deadline = bundle_started + bundle_timeout
+
+            def run_bundle_stage(stage: str, task: Callable) -> Tuple:
+                timeout = max(0.0, bundle_deadline - time.monotonic())
+                payload, error, _ = self._run_with_retry(
+                    task, timeout, f"fundamental_{stage}",
+                    quarantine_key=("akshare", stage),
+                )
+                if error or payload is None:
+                    reason = error or f"fundamental_{stage} timeout"
+                    logger.warning("[Fundamental] stock=%s stage=%s error=%s", stock_code, stage, reason)
+                    return None, "", [reason]
+                return payload
+
+            bundle_err_msg = None
+            try:
+                bundle_payload = self._fundamental_adapter.get_fundamental_bundle(
+                    stock_code, run_stage=run_bundle_stage,
+                )
+            except Exception as exc:
+                bundle_payload, bundle_err_msg = None, str(exc)
+            bundle_ms = int((time.monotonic() - bundle_started) * 1000)
             _consume_budget(bundle_ms)
             if not isinstance(bundle_payload, dict):
                 bundle_status = "failed"
