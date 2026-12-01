@@ -1,13 +1,69 @@
 """Deterministic regression tests for timed-out fundamental background work."""
 
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from threading import BoundedSemaphore, Event, Thread, current_thread
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import pandas as pd
 
 from data_provider.base import DataFetcherManager
+
+
+def test_slow_optional_endpoint_preserves_financials_for_each_stock():
+    manager = DataFetcherManager(fetchers=[])
+    config = SimpleNamespace(
+        enable_fundamental_pipeline=True, fundamental_cache_ttl_seconds=0,
+        fundamental_stage_timeout_seconds=0.15,
+        fundamental_fetch_timeout_seconds=0.15, fundamental_retry_max=1,
+    )
+    release = Event()
+    workers = []
+    core_codes = []
+    empty_block = {"status": "not_supported", "data": {}, "source_chain": [], "errors": []}
+
+    def fetch(candidates, **kwargs):
+        endpoint, args = candidates[0]
+        if endpoint == "stock_financial_abstract":
+            code = args["symbol"]
+            core_codes.append(code)
+            revenue = 100 if code == "601328" else 200
+            return pd.DataFrame({
+                "指标": ["营业总收入", "归母净利润", "经营现金流量净额", "净资产收益率(ROE)"],
+                "20260930": [revenue, 10, 50, 8],
+            }), endpoint, []
+        if endpoint == "stock_yjyg_em":
+            workers.append(current_thread())
+            release.wait()
+            return pd.DataFrame({"股票代码": ["601328"], "业绩预告摘要": ["late forecast"]}), endpoint, []
+        return None, "", []
+
+    try:
+        with patch("src.config.get_config", return_value=config), \
+                patch.object(manager._fundamental_adapter, "_call_df_candidates", side_effect=fetch), \
+                patch.object(manager, "get_capital_flow_context", return_value=empty_block), \
+                patch.object(manager, "get_dragon_tiger_context", return_value=empty_block), \
+                patch.object(manager, "get_board_context", return_value=empty_block):
+            contexts = [manager.get_fundamental_context(code, realtime_quote=None)
+                        for code in ("601328", "601288")]
+        assert core_codes == ["601328", "601288"]
+        assert len(workers) == 1  # The hung forecast stays quarantined, not financials.
+        for context, revenue in zip(contexts, (100, 200)):
+            financials = context["earnings"]["data"]["financial_report"]
+            assert financials["revenue"] == revenue
+            assert financials["operating_cash_flow"] == 50
+            assert financials["report_date"] == "2026-09-30"
+            assert any("fundamental_earnings_forecast timeout" in error
+                       for error in context["earnings"]["errors"])
+        snapshots = deepcopy(contexts)
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(timeout=2)
+            assert not worker.is_alive()
+    assert contexts == snapshots  # Late results cannot mutate a report already returned.
 
 
 def test_repeated_capital_flow_timeouts_do_not_spawn_more_background_workers():
