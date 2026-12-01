@@ -12,7 +12,7 @@ import logging
 import math
 import re
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -369,9 +369,18 @@ class AkshareFundamentalAdapter:
                 continue
         return None, None, errors
 
-    def get_fundamental_bundle(self, stock_code: str) -> Dict[str, Any]:
+    def get_fundamental_bundle(
+        self,
+        stock_code: str,
+        *,
+        run_stage: Optional[Callable[[str, Callable], Tuple]] = None,
+    ) -> Dict[str, Any]:
         """
         Return normalized fundamental blocks from AkShare with partial tolerance.
+
+        A caller may bound each fetch separately, retaining completed financial
+        data when a later optional endpoint times out. Parsing stays on the
+        caller thread; timed-out workers cannot mutate the returned bundle.
         """
         result: Dict[str, Any] = {
             "status": "not_supported",
@@ -390,8 +399,12 @@ class AkshareFundamentalAdapter:
         stock_code = _normalize_code(stock_code)
         report_dates = _recent_report_dates()
 
+        def fetch(stage: str, candidates: List, **kwargs: Any) -> Tuple:
+            task = lambda: self._call_df_candidates(candidates, **kwargs)
+            return run_stage(stage, task) if run_stage is not None else task()
+
         # Financial indicators
-        fin_df, fin_source, fin_errors = self._call_df_candidates([
+        fin_df, fin_source, fin_errors = fetch("financial_indicators", [
             ("stock_financial_abstract", {"symbol": stock_code}),
             ("stock_financial_analysis_indicator", {"symbol": stock_code}),
             ("stock_financial_analysis_indicator", {}),
@@ -436,7 +449,7 @@ class AkshareFundamentalAdapter:
                     result["source_chain"].append(f"growth:{fin_source}")
 
         # Earnings forecast
-        forecast_df, forecast_source, forecast_errors = self._call_df_candidates([
+        forecast_df, forecast_source, forecast_errors = fetch("earnings_forecast", [
             ("stock_yjyg_em", {"date": report_date})
             for report_date in report_dates
         ], stock_code=stock_code)
@@ -450,7 +463,7 @@ class AkshareFundamentalAdapter:
                     result["source_chain"].append(f"earnings_forecast:{forecast_source}")
 
         # Earnings quick report
-        quick_df, quick_source, quick_errors = self._call_df_candidates([
+        quick_df, quick_source, quick_errors = fetch("earnings_quick", [
             ("stock_yjkb_em", {"date": report_date})
             for report_date in report_dates
         ], stock_code=stock_code)
@@ -464,7 +477,7 @@ class AkshareFundamentalAdapter:
                     result["source_chain"].append(f"earnings_quick:{quick_source}")
 
         # Dividend details (cash dividend, pre-tax)
-        dividend_df, dividend_source, dividend_errors = self._call_df_candidates([
+        dividend_df, dividend_source, dividend_errors = fetch("dividend", [
             ("stock_fhps_detail_em", {"symbol": stock_code}),
             ("stock_history_dividend_detail", {"symbol": stock_code, "indicator": "分红", "date": ""}),
             ("stock_dividend_cninfo", {"symbol": stock_code}),
@@ -477,7 +490,7 @@ class AkshareFundamentalAdapter:
                 result["source_chain"].append(f"dividend:{dividend_source}")
 
         # Institution / top shareholders
-        inst_df, inst_source, inst_errors = self._call_df_candidates([
+        inst_df, inst_source, inst_errors = fetch("institution", [
             ("stock_institute_hold", {
                 "symbol": f"{report_date[:4]}{int(report_date[4:6]) // 3}",
             })
@@ -491,7 +504,7 @@ class AkshareFundamentalAdapter:
                 result["institution"]["institution_holding_change"] = inst_change
                 result["source_chain"].append(f"institution:{inst_source}")
 
-        top10_df, top10_source, top10_errors = self._call_df_candidates([
+        top10_df, top10_source, top10_errors = fetch("top10", [
             ("stock_gdfx_top_10_em", {"symbol": shareholder_symbol, "date": report_date})
             for report_date in report_dates
         ])
